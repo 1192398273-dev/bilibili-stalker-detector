@@ -1,4 +1,4 @@
-# Bilibili Stalker Detector
+# Bilibili Stalker Detector/b站成分鉴定
 
 在B站评论区自动标记用户的成分标签（关注游戏/VTuber），支持 Shadow DOM 穿透、请求队列防风控。
 
