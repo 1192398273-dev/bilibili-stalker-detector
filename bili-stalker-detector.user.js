@@ -14,8 +14,8 @@
 // @match https://t.bilibili.com/*
 // @icon https://static.hdslb.com/images/favicon.ico
 // @grant none
-// @downloadURL https://update.greasyfork.org/scripts/582295/b%E7%AB%99%E6%88%90%E5%88%86%E9%89%B4%E5%AE%9A%E5%99%A8.user.js
-// @updateURL https://update.greasyfork.org/scripts/582295/b%E7%AB%99%E6%88%90%E5%88%86%E9%89%B4%E5%AE%9A%E5%99%A8.meta.js
+// @downloadURL https://raw.githubusercontent.com/bamboocat88/bilibili-stalker-detector/main/bili-stalker-detector.user.js
+// @updateURL https://raw.githubusercontent.com/bamboocat88/bilibili-stalker-detector/main/bili-stalker-detector.meta.js
 // ==/UserScript==
 
 /*
@@ -30,11 +30,12 @@
  * 技术细节：
  * - Shadow DOM 穿透：B站评论区使用多层 Shadow DOM，脚本递归穿透查找
  * - 请求队列 + 300ms 间隔：避免触发 B站 API 风控
- * - 持续重扫：每3秒检测新加载的评论（B站虚拟滚动会复用/新增DOM）
+ * - MutationObserver + 定时器双保险：覆盖虚拟滚动、懒加载等场景
  * - UID 去重：已标记的用户不再重复请求
  *
- * 颜色方案：各游戏的品牌色
- * 数据来源：各游戏官方B站账号的UID及关键词
+ * 自定义标签：
+ * - 修改 CHECKERS 中任意 name 即可更改显示名称
+ * - 增删条目只需在 CHECKERS 数组中操作，颜色和头像跟随条目
  */
 
 (function() {
@@ -42,15 +43,16 @@
 
  window.__BILI_COMP_LOADED__ = true;
 
+ /* ─────────────── 用户可编辑配置区 ─────────────── */
  /* 改显示名称直接改 name 就行，颜色和头像自动对应，不用改别处 */
  const CHECKERS = [
- { name:"原神", uids:[401742377], keywords:["原神","米哈游"], workKeywords:["原神"],
+ { name:"原神", uids:[401742377], keywords:["原神","米哈游"], workKeywords:["原神"], mhy:true,
  bg:"rgba(67,183,100,0.25)", txt:"#43b764",
  img:"https://i2.hdslb.com/bfs/face/d2a95376140fb1e5efbcbed70ef62891a3e5284f.jpg@48w_48h_1s.avif" },
- { name:"崩坏3", uids:[27534330], keywords:["崩坏3"], workKeywords:["崩坏3"],
+ { name:"崩坏3", uids:[27534330], keywords:["崩坏3"], workKeywords:["崩坏3"], mhy:true,
  bg:"rgba(196,73,79,0.25)", txt:"#c4494f",
  img:"https://i0.hdslb.com/bfs/face/f861b2ff49d2bb996ec5fd05ba7a1eeb320dbf7b.jpg@48w_48h_1s.avif" },
- { name:"崩铁", uids:[1340190821,508103429], keywords:["崩铁","星穹铁道","崩坏：星穹铁道"], workKeywords:["崩铁","星穹铁道"],
+ { name:"崩铁", uids:[1340190821,508103429], keywords:["崩铁","星穹铁道","崩坏：星穹铁道"], workKeywords:["崩铁","星穹铁道"], mhy:true,
  bg:"rgba(84,119,204,0.25)", txt:"#5477cc",
  img:"https://i2.hdslb.com/bfs/face/c27e19b8861be105b9d80b6743756c35027ae736.jpg@48w_48h_1s.avif" },
  { name:"王者荣耀", uids:[57863910,392836434], keywords:["王者荣耀"], workKeywords:["王者荣耀","王者"],
@@ -68,7 +70,7 @@
  { name:"鸣潮", uids:[1955897084], keywords:["鸣潮","库洛"], workKeywords:["鸣潮"],
  bg:"rgba(225,112,85,0.25)", txt:"#e17055",
  img:"https://i2.hdslb.com/bfs/face/d5e2f2f5f5a9e82d0c4fd4f66b40b883d7a4e336.jpg@48w_48h_1s.avif" },
- { name:"绝区零", uids:[1636034895], keywords:["绝区零"], workKeywords:["绝区零"],
+ { name:"绝区零", uids:[1636034895], keywords:["绝区零"], workKeywords:["绝区零"], mhy:true,
  bg:"rgba(255,211,67,0.25)", txt:"#b7950b",
  img:"https://i2.hdslb.com/bfs/face/f013e3aacdc4e3254a476648e1cec3f39b7df097.jpg@48w_48h_1s.avif" },
  { name:"战双帕弥什", uids:[382651856], keywords:["战双","帕弥什"], workKeywords:["战双","帕弥什"],
@@ -83,6 +85,7 @@
  { name:"异环", uids:[3546636978489848], keywords:["异环"], workKeywords:["异环"],
  bg:"rgba(0,184,148,0.25)", txt:"#00b894",
  img:"https://i2.hdslb.com/bfs/face/5790579b2517b237df23d765719157ddf3537091.jpg@48w_48h_1s.avif" },
+ /* ↓ 合并标签：type 是内部标识（不要改），name 是显示名称（可以改） */
  { name:"米哈游股东", type:"mhy-shareholder", uids:[], keywords:[], workKeywords:[],
  bg:"rgba(255,215,0,0.25)", txt:"#b8860b",
  img:"https://i2.hdslb.com/bfs/face/ad15d0c73aeed1eae54a6948b94b44230a405eea.jpg@48w_48h_1s.avif" },
@@ -90,35 +93,45 @@
  bg:"rgba(205,127,50,0.22)", txt:"#8b5a2b",
  img:"https://i2.hdslb.com/bfs/face/ad15d0c73aeed1eae54a6948b94b44230a405eea.jpg@48w_48h_1s.avif" },
  ];
+ /* ─────────────── 配置区结束 ─────────────── */
 
- /* 注入米哈游股东闪烁动画 */
- if (!document.getElementById('mhy-flash-anim')) {
- var animStyle = document.createElement('style');
- animStyle.id = 'mhy-flash-anim';
- animStyle.textContent = '@keyframes mhyFlash { ' +
-   '0%,100% { background:rgba(255,215,0,0.25); } ' +
-   '50% { background:rgba(255,215,0,0.55); } ' +
- '} @keyframes mhyFlashDim { ' +
-   '0%,100% { background:rgba(205,127,50,0.18); } ' +
-   '50% { background:rgba(205,127,50,0.45); } ' +
- '}';
- document.head.appendChild(animStyle);
- }
-
- /* 构建标签快速查找表 */
+ /* 构建查找表 */
  var TAG = {};
- var MERGED_TAGS = {};  /* 合并标签 type→name 映射 */
+ var MERGED_TAGS = {};      /* type → name */
+ var ACTIVE_CHECKERS = [];  /* 剔除合并标签后的检测条目（避免空循环） */
+ var MIHOYO_GAMES = [];     /* 参与合并的米家游戏名列表（带 mhy:true 的条目自动收录） */
+
  CHECKERS.forEach(function(c) {
  TAG[c.name] = c;
- if (c.type) MERGED_TAGS[c.type] = c.name;
+ if (c.type) { MERGED_TAGS[c.type] = c.name; return; }
+ ACTIVE_CHECKERS.push(c);
+ if (c.mhy) MIHOYO_GAMES.push(c.name);
  });
 
- const followsApi = 'https://api.bilibili.com/x/relation/followings?vmid=';
- const worksApi = 'https://api.bilibili.com/x/space/wbi/arc/search?mid=';
- const cache = {};
+ /* ─────────────── 动画CSS（单一定义，多处复用） ─────────────── */
+ var ANIM_CSS = '@keyframes mhyFlash{' +
+ '0%,100%{background:rgba(255,215,0,0.25)}50%{background:rgba(255,215,0,0.55)}' +
+ '}@keyframes mhyFlashDim{' +
+ '0%,100%{background:rgba(205,127,50,0.18)}50%{background:rgba(205,127,50,0.45)}' +
+ '}';
+
+ function injectAnimStyle(target) {
+ if (!target || target.querySelector('#mhy-flash-anim')) return;
+ var s = document.createElement('style');
+ s.id = 'mhy-flash-anim';
+ s.textContent = ANIM_CSS;
+ target.appendChild(s);
+ }
+ injectAnimStyle(document.head);
+
+ /* ─────────────── 请求队列 ─────────────── */
+ var cache = {};
  var processedUids = {};
  var requestQueue = [];
  var processing = false;
+
+ const followsApi = 'https://api.bilibili.com/x/relation/followings?vmid=';
+ const worksApi  = 'https://api.bilibili.com/x/space/wbi/arc/search?mid=';
 
  function makeBadgeEl(badges) {
  var wrap = document.createElement('span');
@@ -128,20 +141,21 @@
  if (!c || !c.name) continue;
  if (c.img) {
  var img = document.createElement('img');
- img.src = c.img;
- img.alt = c.name;
+ img.src = c.img; img.alt = c.name;
  img.style.cssText = 'width:12px;height:12px;border-radius:50%;border:1px solid #fff;display:inline-block';
  wrap.appendChild(img);
  }
  var span = document.createElement('span');
  span.textContent = c.name;
- span.style.cssText = 'background:' + (c.bg || 'rgba(128,128,128,0.2)') + ';color:' + (c.txt || '#666') + ';border-radius:4px;padding:0 3px;font-size:9px;line-height:14px';
+ span.style.cssText =
+ 'background:' + (c.bg || 'rgba(128,128,128,0.2)') + ';' +
+ 'color:' + (c.txt || '#666') + ';' +
+ 'border-radius:4px;padding:0 3px;font-size:9px;line-height:14px';
  if (c.type === 'mhy-shareholder') {
  span.style.animation = 'mhyFlash 0.8s ease-in-out infinite';
  span.style.fontWeight = '700';
  span.style.border = '1px solid rgba(255,215,0,0.6)';
- }
- if (c.type === 'mhy-elder') {
+ } else if (c.type === 'mhy-elder') {
  span.style.animation = 'mhyFlashDim 1.2s ease-in-out infinite';
  span.style.fontWeight = '600';
  span.style.border = '1px solid rgba(205,127,50,0.5)';
@@ -151,20 +165,19 @@
  return wrap;
  }
 
- function extractUserInfo(userInfoEl) {
+ /* ─────────────── DOM提取 ─────────────── */
+ function extractUidFromUserInfo(el) {
  try {
- var userSr = userInfoEl.shadowRoot;
- if (!userSr) return null;
- var a = userSr.querySelector('#user-name > a');
+ var sr = el.shadowRoot;
+ if (!sr) return null;
+ var a = sr.querySelector('#user-name > a');
  if (!a) return null;
- var href = a.getAttribute('href') || '';
- var m = href.match(/space\.bilibili\.com\/(\d+)/);
- if (!m) return null;
- return m[1];
- } catch (e) { return null; }
+ var m = (a.getAttribute('href') || '').match(/space\.bilibili\.com\/(\d+)/);
+ return m ? m[1] : null;
+ } catch(e) { return null; }
  }
 
- function extractUserFromThread(threadEl) {
+ function extractFromThread(threadEl) {
  try {
  var sr = threadEl.shadowRoot;
  if (!sr) return null;
@@ -174,42 +187,35 @@
  if (!csr) return null;
  var ui = csr.querySelector('#header > bili-comment-user-info');
  if (!ui) return null;
- var uid = extractUserInfo(ui);
- return uid ? { uid: uid, el: ui, shadowRoot: csr } : null;
- } catch (e) { return null; }
+ var uid = extractUidFromUserInfo(ui);
+ return uid ? { uid:uid, el:ui, shadowRoot:csr } : null;
+ } catch(e) { return null; }
  }
 
- function extractUserFromReply(replyEl) {
+ function extractFromReply(replyEl) {
  try {
  var sr = replyEl.shadowRoot;
  if (!sr) return null;
  var ui = sr.querySelector('#body > #main > bili-comment-user-info');
  if (!ui) return null;
- var uid = extractUserInfo(ui);
- return uid ? { uid: uid, el: ui, shadowRoot: sr } : null;
- } catch (e) { return null; }
+ var uid = extractUidFromUserInfo(ui);
+ return uid ? { uid:uid, el:ui, shadowRoot:sr } : null;
+ } catch(e) { return null; }
  }
 
- function enqueue(uid, callback) {
- if (cache[uid]) { callback(cache[uid].badges); return; }
- requestQueue.push({ uid: uid, cb: callback });
- if (!processing) processQueue();
- }
-
- /* 第一关：关注列表匹配（UID + 昵称/签名关键词）*/
+ /* ─────────────── 成分匹配 ─────────────── */
  function matchFollowings(list) {
  var badges = [];
- for (var i = 0; i < CHECKERS.length; i++) {
- var c = CHECKERS[i];
+ /* 只遍历可检测条目，跳过 type 合并标签（uids/keywords 为空，白白循环） */
+ for (var i = 0; i < ACTIVE_CHECKERS.length; i++) {
+ var c = ACTIVE_CHECKERS[i];
  for (var j = 0; j < list.length; j++) {
  var f = list[j];
- /* UID 匹配 */
  if (c.uids && Array.isArray(c.uids) && c.uids.indexOf(f.mid) >= 0) {
  badges.push(c.name); j = list.length; break;
  }
- /* 关键词匹配（昵称+签名）*/
  var text = (f.uname || '') + ' ' + (f.sign || '');
- for (var k = 0; k < c.keywords.length; k++) {
+ for (var k = 0; k < (c.keywords || []).length; k++) {
  if (text.indexOf(c.keywords[k]) >= 0) {
  badges.push(c.name); j = list.length; break;
  }
@@ -219,19 +225,16 @@
  return badges;
  }
 
- /* 米哈游合并：集齐3个→长老，集齐4个→股东，空出槽位递进显示 */
  function mergeMihoyoTags(badges) {
- var mihoyo = ['原神','崩坏3','崩铁','绝区零'];
+ if (MIHOYO_GAMES.length === 0) return badges;
  var count = 0;
- for (var i = 0; i < mihoyo.length; i++) {
- if (badges.indexOf(mihoyo[i]) >= 0) count++;
+ for (var i = 0; i < MIHOYO_GAMES.length; i++) {
+ if (badges.indexOf(MIHOYO_GAMES[i]) >= 0) count++;
  }
  if (count >= 4) {
  var result = [];
  for (var i = 0; i < badges.length; i++) {
- if (mihoyo.indexOf(badges[i]) < 0) {
- result.push(badges[i]);
- }
+ if (MIHOYO_GAMES.indexOf(badges[i]) < 0) result.push(badges[i]);
  }
  result.push(MERGED_TAGS['mhy-shareholder'] || '米哈游股东');
  return result;
@@ -239,9 +242,7 @@
  if (count === 3) {
  var result = [];
  for (var i = 0; i < badges.length; i++) {
- if (mihoyo.indexOf(badges[i]) < 0) {
- result.push(badges[i]);
- }
+ if (MIHOYO_GAMES.indexOf(badges[i]) < 0) result.push(badges[i]);
  }
  result.push(MERGED_TAGS['mhy-elder'] || '米哈游长老');
  return result;
@@ -249,16 +250,15 @@
  return badges;
  }
 
- /* 第二关：作品标题关键词匹配（仅对第一关未命中的人执行）*/
  function matchWorks(titles, currentBadges) {
  var badges = currentBadges.slice();
- for (var i = 0; i < CHECKERS.length; i++) {
- /* 已命中则跳过 */
- if (badges.indexOf(CHECKERS[i].name) >= 0) continue;
- var c = CHECKERS[i];
+ for (var i = 0; i < ACTIVE_CHECKERS.length; i++) {
+ var c = ACTIVE_CHECKERS[i];
+ if (badges.indexOf(c.name) >= 0) continue;
+ var wks = c.workKeywords || [];
  for (var j = 0; j < titles.length; j++) {
- for (var k = 0; k < c.workKeywords.length; k++) {
- if (titles[j].indexOf(c.workKeywords[k]) >= 0) {
+ for (var k = 0; k < wks.length; k++) {
+ if (titles[j].indexOf(wks[k]) >= 0) {
  badges.push(c.name); j = titles.length; break;
  }
  }
@@ -267,6 +267,7 @@
  return badges;
  }
 
+ /* ─────────────── 异步处理流程 ─────────────── */
  async function processQueue() {
  processing = true;
  while (requestQueue.length > 0) {
@@ -274,97 +275,101 @@
  if (cache[item.uid]) { item.cb(cache[item.uid].badges); continue; }
 
  var badges = [];
-
- /* 第一关：关注列表 */
  try {
- var resp = await fetch(followsApi + item.uid + '&ps=50', { credentials: 'include' });
- var data = await resp.json();
- if (data.code === 0 && data.data && data.data.list) {
- badges = matchFollowings(data.data.list);
+ var r1 = await fetch(followsApi + item.uid + '&ps=50', { credentials:'include' });
+ var d1 = await r1.json();
+ if (d1.code === 0 && d1.data && d1.data.list) {
+ badges = matchFollowings(d1.data.list);
  }
- } catch (e) { /* 静默 */ }
+ } catch(e) {}
 
- /* 第二关：作品标题（第一关没匹配上的才查）*/
  if (badges.length === 0) {
  try {
- var resp = await fetch(worksApi + item.uid + '&ps=10&pn=1', { credentials: 'include' });
- var data = await resp.json();
- if (data.code === 0 && data.data && data.data.list && data.data.list.vlist) {
- var titles = data.data.list.vlist.map(function(v) { return v.title || ''; });
+ var r2 = await fetch(worksApi + item.uid + '&ps=10&pn=1', { credentials:'include' });
+ var d2 = await r2.json();
+ if (d2.code === 0 && d2.data && d2.data.list && d2.data.list.vlist) {
+ var titles = d2.data.list.vlist.map(function(v){ return v.title || ''; });
  badges = matchWorks(titles, badges);
  }
- } catch (e) { /* 静默 */ }
+ } catch(e) {}
  }
 
  badges = mergeMihoyoTags(badges);
- cache[item.uid] = { badges: badges };
+ cache[item.uid] = { badges:badges };
  item.cb(badges);
 
- if (requestQueue.length > 0) await new Promise(function(r) { setTimeout(r, 300); });
+ if (requestQueue.length > 0) await new Promise(function(r){ setTimeout(r, 300); });
  }
  processing = false;
  }
 
  function insertBadgeAfter(hostSR, userEl, wrap) {
  if (!hostSR || !userEl) return;
- /* Shadow DOM 内注入动画样式（外部 @keyframes 不穿透 Shadow DOM）*/
- try {
- if (!hostSR.querySelector('#mhy-flash-anim')) {
- var srStyle = document.createElement('style');
- srStyle.id = 'mhy-flash-anim';
- srStyle.textContent = '@keyframes mhyFlash { ' +
-   '0%,100% { background:rgba(255,215,0,0.25); } ' +
-   '50% { background:rgba(255,215,0,0.55); } ' +
- '} @keyframes mhyFlashDim { ' +
-   '0%,100% { background:rgba(205,127,50,0.18); } ' +
-   '50% { background:rgba(205,127,50,0.45); } ' +
- '}';
- hostSR.appendChild(srStyle);
- }
- } catch(e) {}
+ injectAnimStyle(hostSR);
  var parent = hostSR.querySelector('#header') || hostSR.querySelector('#body > #main');
  if (!parent) return;
  var next = userEl.nextSibling;
  if (next && next.style && next.style.cssText && next.style.cssText.indexOf('inline-flex') >= 0) return;
- parent.insertBefore(wrap, userEl.nextSibling);
+ try { parent.insertBefore(wrap, userEl.nextSibling); } catch(e) {}
+ }
+
+ function enqueue(uid, callback) {
+ if (cache[uid]) { callback(cache[uid].badges); return; }
+ requestQueue.push({ uid:uid, cb:callback });
+ if (!processing) processQueue();
  }
 
  function processOne(info) {
- if (!info) return;
- if (processedUids[info.uid]) return;
+ if (!info || processedUids[info.uid]) return;
  processedUids[info.uid] = true;
  enqueue(info.uid, function(badges) {
- if (badges.length === 0) return;
+ if (!badges || badges.length === 0) return;
+ var seen = {};
  var unique = [];
- for (var i = 0; i < badges.length; i++) { if (unique.indexOf(badges[i]) < 0) unique.push(badges[i]); }
+ for (var i = 0; i < badges.length; i++) {
+ if (!seen[badges[i]]) { seen[badges[i]] = true; unique.push(badges[i]); }
+ }
  if (unique.length > 5) unique.length = 5;
- try {
- insertBadgeAfter(info.shadowRoot, info.el, makeBadgeEl(unique));
- } catch(e) { /* DOM 可能已分离 */ }
+ try { insertBadgeAfter(info.shadowRoot, info.el, makeBadgeEl(unique)); } catch(e) {}
  });
  }
 
- function processWithRetry(fn, el, retries) {
+ /* 带重试的元素提取（首次可能 ShadowDOM 未就绪） */
+ function extractWithRetry(extractor, el, retries) {
  if (retries === undefined) retries = 5;
- var info = fn(el);
- if (!info) { if (retries > 0) setTimeout(function() { processWithRetry(fn, el, retries - 1); }, 600); return; }
+ var info = extractor(el);
+ if (!info) {
+ if (retries > 0) { setTimeout(function(){ extractWithRetry(extractor, el, retries - 1); }, 600); }
+ return;
+ }
  processOne(info);
  }
 
- function scanThreadReplies(thread, retries) {
- if (retries === undefined) retries = 5;
+ /* ─────────────── 评论区扫描 ─────────────── */
+ function scanReplies(thread) {
  try {
  var tsr = thread.shadowRoot;
- if (!tsr) { if (retries > 0) setTimeout(function() { scanThreadReplies(thread, retries - 1); }, 600); return; }
+ if (!tsr) return;
  var replies = tsr.querySelector('#replies > bili-comment-replies-renderer');
  if (!replies) return;
  var rsr = replies.shadowRoot;
- if (!rsr) return;
+ if (!rsr) {
+ /* ShadowDOM 未就绪，等它加载 */
+ var ro = new MutationObserver(function() {
+ var r = replies.shadowRoot;
+ if (r && r.querySelector('#expander-contents')) {
+ ro.disconnect();
+ scanReplies(thread);
+ }
+ });
+ ro.observe(replies, { childList:true });
+ return;
+ }
  var contents = rsr.querySelector('#expander-contents');
  if (!contents) return;
  var replyEls = contents.querySelectorAll('bili-comment-reply-renderer');
- for (var j = 0; j < replyEls.length; j++) processWithRetry(extractUserFromReply, replyEls[j]);
- } catch (e) {}
+ for (var j = 0; j < replyEls.length; j++) extractWithRetry(extractFromReply, replyEls[j]);
+ } catch(e) {}
  }
 
  function scanComments() {
@@ -376,8 +381,8 @@
  if (!feed) return;
  var threads = feed.querySelectorAll('bili-comment-thread-renderer');
  for (var i = 0; i < threads.length; i++) {
- processWithRetry(extractUserFromThread, threads[i]);
- scanThreadReplies(threads[i]);
+ extractWithRetry(extractFromThread, threads[i]);
+ scanReplies(threads[i]);
  }
  }
 
@@ -388,19 +393,22 @@
  if (!sr) { setTimeout(observeComments, 500); return; }
  var feed = sr.querySelector('#feed');
  if (!feed) {
- var ro = new MutationObserver(function() { if (sr.querySelector('#feed')) { ro.disconnect(); observeComments(); } });
- ro.observe(sr, { childList: true, subtree: true });
+ var ro = new MutationObserver(function() {
+ if (sr.querySelector('#feed')) { ro.disconnect(); observeComments(); }
+ });
+ ro.observe(sr, { childList:true, subtree:true });
  return;
  }
- var observer = new MutationObserver(function() { scanComments(); });
- observer.observe(feed, { childList: true, subtree: true });
+ var obs = new MutationObserver(function() { scanComments(); });
+ obs.observe(feed, { childList:true, subtree:true });
  scanComments();
  }
 
  function waitForComments() {
  if (document.querySelector('bili-comments')) {
  observeComments();
- setInterval(function() { scanComments(); }, 3000);
+ /* MutationObserver 覆盖新增评论；定时器兜底虚拟滚动复用/懒加载 */
+ setInterval(scanComments, 3000);
  return;
  }
  setTimeout(waitForComments, 500);
@@ -408,4 +416,5 @@
 
  if (document.readyState === 'complete') { waitForComments(); }
  else { window.addEventListener('load', waitForComments); }
+
 })();
