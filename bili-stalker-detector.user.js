@@ -1,13 +1,13 @@
 // ==UserScript==
-// @name b站成分鉴定器 V1.4
+// @name b站成分鉴定器 V1.5
 // @namespace https://greasyfork.org/zh-CN/scripts
-// @version 1.4
+// @version 1.5
 // @author Deepseek+Openclaw
 // @license MIT
 // @homepageURL https://greasyfork.org/zh-CN/scripts
 // @supportURL https://greasyfork.org/zh-CN/scripts
 // @run-at document-idle
-// @description 在B站评论区自动标记成分：关注UID匹配 + 昵称/签名关键词 + 作品标题关键词三重检测，支持13款游戏/虚拟主播
+// @description 在B站评论区自动标记成分：关注UID+签名+作品+动态内容四重检测，支持13款游戏/虚拟主播
 // @match https://www.bilibili.com/video/*
 // @match https://www.bilibili.com/read/*
 // @match https://www.bilibili.com/bangumi/*
@@ -22,19 +22,23 @@
  * 哔哩哔哩成分检测器 (Bilibili Stalker Detector)
  *
  * 工作原理：
- * 1. 遍历B站评论区所有用户，提取UID
- * 2. 通过B站 API 查询用户的关注列表
- * 3. 三重检测：UID精确匹配 → 昵称/签名关键词匹配 → 作品标题关键词匹配
- * 4. 匹配到则在该用户的头像旁显示成分标签（最多5个）
+ * 1. 穿透B站评论区多层 Shadow DOM，提取所有用户 UID
+ * 2. 四重检测逐层递进：
+ *    ① 关注列表 → UID精确匹配 + 昵称/签名关键词匹配
+ *    ② 作品列表 → 作品标题关键词匹配
+ *    ③ 动态内容 → 用户近期动态关键词匹配（跳过直播/评分等无文本类型）
+ * 3. 匹配到则在该用户的头像旁显示成分标签（最多5个）
  *
  * 技术细节：
- * - Shadow DOM 穿透：B站评论区使用多层 Shadow DOM，脚本递归穿透查找
+ * - Shadow DOM 穿透：评论区多层 Shadow DOM，脚本递归穿透查找
  * - 请求队列 + 300ms 间隔：避免触发 B站 API 风控
  * - MutationObserver + 定时器双保险：覆盖虚拟滚动、懒加载等场景
  * - UID 去重：已标记的用户不再重复请求
+ * - v1.5 优化：作品+动态并行请求，关注列表命中5标签提前退出
  *
  * 自定义标签：
  * - 修改 CHECKERS 中任意 name 即可更改显示名称
+ * - 米哈游股东/长老标签通过 type 字段自动识别，改 name 不影响合并逻辑
  * - 增删条目只需在 CHECKERS 数组中操作，颜色和头像跟随条目
  */
 
@@ -98,8 +102,8 @@
  /* 构建查找表 */
  var TAG = {};
  var MERGED_TAGS = {};      /* type → name */
- var ACTIVE_CHECKERS = [];  /* 剔除合并标签后的检测条目（避免空循环） */
- var MIHOYO_GAMES = [];     /* 参与合并的米家游戏名列表（带 mhy:true 的条目自动收录） */
+ var ACTIVE_CHECKERS = [];  /* 剔除合并标签后的检测条目 */
+ var MIHOYO_GAMES = [];     /* 参与合并的米家游戏名列表 */
 
  CHECKERS.forEach(function(c) {
  TAG[c.name] = c;
@@ -108,7 +112,7 @@
  if (c.mhy) MIHOYO_GAMES.push(c.name);
  });
 
- /* ─────────────── 动画CSS（单一定义，多处复用） ─────────────── */
+ /* ─────────────── 动画CSS ─────────────── */
  var ANIM_CSS = '@keyframes mhyFlash{' +
  '0%,100%{background:rgba(255,215,0,0.25)}50%{background:rgba(255,215,0,0.55)}' +
  '}@keyframes mhyFlashDim{' +
@@ -131,7 +135,14 @@
  var processing = false;
 
  const followsApi = 'https://api.bilibili.com/x/relation/followings?vmid=';
- const worksApi  = 'https://api.bilibili.com/x/space/wbi/arc/search?mid=';
+ const worksApi   = 'https://api.bilibili.com/x/space/wbi/arc/search?mid=';
+ const dynamicsApi = 'https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=';
+
+ /* 跳过的动态类型：直播推荐/直播 */
+ var DYNAMIC_SKIP_TYPES = {
+ 'DYNAMIC_TYPE_LIVE_RCMD': true,
+ 'DYNAMIC_TYPE_LIVE': true
+ };
 
  function makeBadgeEl(badges) {
  var wrap = document.createElement('span');
@@ -206,12 +217,11 @@
  /* ─────────────── 成分匹配 ─────────────── */
  function matchFollowings(list) {
  var badges = [];
- /* 只遍历可检测条目，跳过 type 合并标签（uids/keywords 为空，白白循环） */
- for (var i = 0; i < ACTIVE_CHECKERS.length; i++) {
+ for (var i = 0; i < ACTIVE_CHECKERS.length && badges.length < 5; i++) {
  var c = ACTIVE_CHECKERS[i];
  for (var j = 0; j < list.length; j++) {
  var f = list[j];
- if (c.uids && Array.isArray(c.uids) && c.uids.indexOf(f.mid) >= 0) {
+ if (c.uids && c.uids.indexOf(f.mid) >= 0) {
  badges.push(c.name); j = list.length; break;
  }
  var text = (f.uname || '') + ' ' + (f.sign || '');
@@ -252,7 +262,7 @@
 
  function matchWorks(titles, currentBadges) {
  var badges = currentBadges.slice();
- for (var i = 0; i < ACTIVE_CHECKERS.length; i++) {
+ for (var i = 0; i < ACTIVE_CHECKERS.length && badges.length < 5; i++) {
  var c = ACTIVE_CHECKERS[i];
  if (badges.indexOf(c.name) >= 0) continue;
  var wks = c.workKeywords || [];
@@ -267,6 +277,95 @@
  return badges;
  }
 
+ /* ─────────────── 动态内容提取与匹配 ─────────────── */
+ function extractMajorText(major, texts) {
+ if (!major) return;
+ if (major.archive) {
+ if (major.archive.title) texts.push(major.archive.title);
+ if (major.archive.desc) texts.push(major.archive.desc);
+ }
+ if (major.draw && major.draw.items) {
+ for (var d = 0; d < major.draw.items.length; d++) {
+ var desc = major.draw.items[d].description;
+ if (desc && typeof desc === 'string') texts.push(desc);
+ }
+ }
+ if (major.article) {
+ if (major.article.title) texts.push(major.article.title);
+ if (major.article.desc) texts.push(major.article.desc);
+ }
+ if (major.opus) {
+ if (major.opus.title) texts.push(major.opus.title);
+ if (major.opus.summary && major.opus.summary.text) texts.push(major.opus.summary.text);
+ }
+ }
+
+ function extractDynamicText(item) {
+ var m = item.modules;
+ if (!m) return '';
+ var texts = [];
+ var dyn = m.module_dynamic;
+ if (dyn) {
+ if (dyn.desc && dyn.desc.text) texts.push(dyn.desc.text);
+ extractMajorText(dyn.major, texts);
+ }
+ if (m.module_interaction && m.module_interaction.items) {
+ for (var i = 0; i < m.module_interaction.items.length; i++) {
+ var inter = m.module_interaction.items[i];
+ if (inter.desc && inter.desc.text) texts.push(inter.desc.text);
+ }
+ }
+ if (m.module_author) {
+ if (m.module_author.name) texts.push(m.module_author.name);
+ if (m.module_author.pub_action) texts.push(m.module_author.pub_action);
+ }
+ if (item.orig) texts.push(extractDynamicText(item.orig));
+ return texts.join(' | ');
+ }
+
+ function matchDynamics(items, currentBadges) {
+ var badges = currentBadges.slice();
+ var remaining = [];
+ for (var i = 0; i < ACTIVE_CHECKERS.length; i++) {
+ if (badges.indexOf(ACTIVE_CHECKERS[i].name) < 0) remaining.push(ACTIVE_CHECKERS[i]);
+ }
+ if (remaining.length === 0) return badges;
+
+ var matchCount = 0;
+ for (var i = 0; i < items.length; i++) {
+ var item = items[i];
+ if (DYNAMIC_SKIP_TYPES[item.type]) continue;
+ var text = extractDynamicText(item);
+ if (text.length < 3) continue;
+ if (/^[\d.\s★☆\-+×÷⭐🌟✨]+$/.test(text)) continue;
+
+ for (var j = 0; j < remaining.length; j++) {
+ var c = remaining[j];
+ var kw = c.workKeywords || [];
+ for (var k = 0; k < kw.length; k++) {
+ if (text.indexOf(kw[k]) >= 0) {
+ badges.push(c.name);
+ remaining.splice(j, 1);
+ j--;
+ matchCount++;
+ break;
+ }
+ }
+ if (remaining.length === 0) break;
+ }
+ if (remaining.length === 0 || badges.length >= 5) break;
+ if (matchCount >= 3) break;
+ }
+ return badges;
+ }
+
+ function hasUnmatched(badges) {
+ for (var i = 0; i < ACTIVE_CHECKERS.length; i++) {
+ if (badges.indexOf(ACTIVE_CHECKERS[i].name) < 0) return true;
+ }
+ return false;
+ }
+
  /* ─────────────── 异步处理流程 ─────────────── */
  async function processQueue() {
  processing = true;
@@ -275,6 +374,8 @@
  if (cache[item.uid]) { item.cb(cache[item.uid].badges); continue; }
 
  var badges = [];
+
+ // ① 关注列表
  try {
  var r1 = await fetch(followsApi + item.uid + '&ps=50', { credentials:'include' });
  var d1 = await r1.json();
@@ -283,13 +384,27 @@
  }
  } catch(e) {}
 
- if (badges.length === 0) {
+ // ② 作品 + 动态 并行请求（标签未满且还有未匹配条目时）
+ if (badges.length < 5 && hasUnmatched(badges)) {
  try {
- var r2 = await fetch(worksApi + item.uid + '&ps=10&pn=1', { credentials:'include' });
- var d2 = await r2.json();
+ var results = await Promise.allSettled([
+ fetch(worksApi + item.uid + '&ps=10&pn=1', { credentials:'include' }),
+ fetch(dynamicsApi + item.uid, { credentials:'include' })
+ ]);
+ // 作品
+ if (results[0].status === 'fulfilled') {
+ var d2 = await results[0].value.json();
  if (d2.code === 0 && d2.data && d2.data.list && d2.data.list.vlist) {
  var titles = d2.data.list.vlist.map(function(v){ return v.title || ''; });
  badges = matchWorks(titles, badges);
+ }
+ }
+ // 动态
+ if (results[1].status === 'fulfilled' && badges.length < 5 && hasUnmatched(badges)) {
+ var d3 = await results[1].value.json();
+ if (d3.code === 0 && d3.data && d3.data.items) {
+ badges = matchDynamics(d3.data.items, badges);
+ }
  }
  } catch(e) {}
  }
@@ -354,7 +469,6 @@
  if (!replies) return;
  var rsr = replies.shadowRoot;
  if (!rsr) {
- /* ShadowDOM 未就绪，等它加载 */
  var ro = new MutationObserver(function() {
  var r = replies.shadowRoot;
  if (r && r.querySelector('#expander-contents')) {
@@ -407,7 +521,6 @@
  function waitForComments() {
  if (document.querySelector('bili-comments')) {
  observeComments();
- /* MutationObserver 覆盖新增评论；定时器兜底虚拟滚动复用/懒加载 */
  setInterval(scanComments, 3000);
  return;
  }
