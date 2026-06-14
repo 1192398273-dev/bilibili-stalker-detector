@@ -1,11 +1,11 @@
-// ==UserScript==
-// @name b站成分鉴定器 V1.5
+﻿// ==UserScript==
+// @name b站成分鉴定器 V1.6
 // @namespace https://greasyfork.org/zh-CN/scripts
-// @version 1.5
+// @version 1.6
 // @author Deepseek+Openclaw
 // @license MIT
-// @homepageURL https://greasyfork.org/zh-CN/scripts
-// @supportURL https://greasyfork.org/zh-CN/scripts
+// @homepageURL https://github.com/bamboocat88/bilibili-stalker-detector
+// @supportURL https://github.com/bamboocat88/bilibili-stalker-detector/issues
 // @run-at document-idle
 // @description 在B站评论区自动标记成分：关注UID+签名+作品+动态内容四重检测，支持13款游戏/虚拟主播
 // @match https://www.bilibili.com/video/*
@@ -35,6 +35,7 @@
  * - MutationObserver + 定时器双保险：覆盖虚拟滚动、懒加载等场景
  * - UID 去重：已标记的用户不再重复请求
  * - v1.5 优化：作品+动态并行请求，关注列表命中5标签提前退出
+ * - v1.6 优化：防重复执行守卫 + 缓存定期清理机制
  *
  * 自定义标签：
  * - 修改 CHECKERS 中任意 name 即可更改显示名称
@@ -45,7 +46,8 @@
 (function() {
  'use strict';
 
- window.__BILI_COMP_LOADED__ = true;
+ if (window.__BILI_COMP_LOADED__) return;
+window.__BILI_COMP_LOADED__ = true;
 
  /* ─────────────── 用户可编辑配置区 ─────────────── */
  /* 改显示名称直接改 name 就行，颜色和头像自动对应，不用改别处 */
@@ -129,17 +131,18 @@
  injectAnimStyle(document.head);
 
  /* ─────────────── 请求队列 ─────────────── */
+ var MAX_PROCESSED_UIDS = 500;
  var cache = {};
  var processedUids = {};
  var requestQueue = [];
  var processing = false;
 
- const followsApi = 'https://api.bilibili.com/x/relation/followings?vmid=';
- const worksApi   = 'https://api.bilibili.com/x/space/wbi/arc/search?mid=';
- const dynamicsApi = 'https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=';
+ const FOLLOWS_API = 'https://api.bilibili.com/x/relation/followings?vmid=';
+ const WORKS_API   = 'https://api.bilibili.com/x/space/wbi/arc/search?mid=';
+ const DYNAMICS_API = 'https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=';
 
  /* 跳过的动态类型：直播推荐/直播 */
- var DYNAMIC_SKIP_TYPES = {
+ const DYNAMIC_SKIP_TYPES = {
  'DYNAMIC_TYPE_LIVE_RCMD': true,
  'DYNAMIC_TYPE_LIVE': true
  };
@@ -147,12 +150,13 @@
  function makeBadgeEl(badges) {
  var wrap = document.createElement('span');
  wrap.style.cssText = 'display:inline-flex;align-items:center;gap:1px;margin:0 1px;vertical-align:middle';
+  wrap.setAttribute('data-bili-stalker', '');
  for (var i = 0; i < badges.length; i++) {
  var c = TAG[badges[i]];
  if (!c || !c.name) continue;
  if (c.img) {
  var img = document.createElement('img');
- img.src = c.img; img.alt = c.name;
+ img.src = c.img; img.alt = c.name; img.onerror = function(){ img.style.display = 'none'; };
  img.style.cssText = 'width:12px;height:12px;border-radius:50%;border:1px solid #fff;display:inline-block';
  wrap.appendChild(img);
  }
@@ -377,7 +381,7 @@
 
  // ① 关注列表
  try {
- var r1 = await fetch(followsApi + item.uid + '&ps=50', { credentials:'include' });
+ var r1 = await fetch(FOLLOWS_API + item.uid + '&ps=50', { credentials:'include' });
  var d1 = await r1.json();
  if (d1.code === 0 && d1.data && d1.data.list) {
  badges = matchFollowings(d1.data.list);
@@ -388,8 +392,8 @@
  if (badges.length < 5 && hasUnmatched(badges)) {
  try {
  var results = await Promise.allSettled([
- fetch(worksApi + item.uid + '&ps=10&pn=1', { credentials:'include' }),
- fetch(dynamicsApi + item.uid, { credentials:'include' })
+ fetch(WORKS_API + item.uid + '&ps=10&pn=1', { credentials:'include' }),
+ fetch(DYNAMICS_API + item.uid, { credentials:'include' })
  ]);
  // 作品
  if (results[0].status === 'fulfilled') {
@@ -424,7 +428,7 @@
  var parent = hostSR.querySelector('#header') || hostSR.querySelector('#body > #main');
  if (!parent) return;
  var next = userEl.nextSibling;
- if (next && next.style && next.style.cssText && next.style.cssText.indexOf('inline-flex') >= 0) return;
+ if (next && next.hasAttribute && next.hasAttribute('data-bili-stalker')) return;
  try { parent.insertBefore(wrap, userEl.nextSibling); } catch(e) {}
  }
 
@@ -437,6 +441,7 @@
  function processOne(info) {
  if (!info || processedUids[info.uid]) return;
  processedUids[info.uid] = true;
+  if (Object.keys(processedUids).length > MAX_PROCESSED_UIDS) { processedUids = {}; cache = {}; }
  enqueue(info.uid, function(badges) {
  if (!badges || badges.length === 0) return;
  var seen = {};
